@@ -13,19 +13,39 @@ using namespace cute;
 
 using Element = half_t;
 using Accumulator = float;
-// blockm 64, blockn 64, head_dim 64
+// Calculate Demand: BlockM 64, BlockN 64, HeadDim 64, Stages 2
 using BlockM = Int<64>;
 using BlockN = Int<64>;
 using HeadDim = Int<64>;
 constexpr int kDefaultStages = 2;
 
 using MmaAtom = MMA_Atom<SM80_16x8x16_F32F16F16F32_TN>;
-// 4 个 warp 全部分布在 M 方向, FA2 algorithm 创新
+
+/**
+ * @brief TiledMma: 128 threads, 64×64×16 tile, 4×1×1 warp-level MMA
+ * warp-level MMA 的 shape 是 16×8×16，per block 128 threads, 4 warps
+ * FA2 4 warps 都在 M 维度上避免跨 warp 的通信；
+ * M 维度：4 warps × 16 = 64
+ * N 维度：1 warp × 8 × 8 (repeats) = 64
+ * K 维度：1 warp × 16 = 16）
+ */
+
 using TiledMma = decltype(make_tiled_mma(MmaAtom{}, Layout<Shape<_4, _1, _1>>{},
                                          Tile<_64, _64, _16>{}));
 
-// XOR-swizzled shared layouts. K is consumed as a normal LDSM operand; V is
-// exposed as logical (D,N) and consumed with the transposed LDSM atom.
+/**
+ * @brief
+ 第一次 GEMM（$S = QK^T$）：$Q$ 是 $(M, D)$，$K$ 是 $(N, D)$，矩阵乘的归约维度是
+ $D$。$Q$ 和 $K$ 在 SMEM 中都沿 $D$ 连续，直接用普通 ldmatrix 加载即可。
+
+ 第二次 GEMM（$O = PV$）：$P$ 是 $(M, N)$，归约维度变成了 $N$；而在 Global
+ Memory 中 $V$ 是按 $(N, D)$ 存储的（沿 $D$ 连续），cp.async 搬进 SMEM 后依然沿
+ $D$ 连续。在 CuTe 的 TN MMA 中，B 矩阵的逻辑形状约定为 $(N_{\text{gemm}},
+ K_{\text{gemm}}) = (D, N)$。因此把 $V$ 的 SMEM 包装成 SmemColAtom（逻辑 (D,
+ N)，沿 D 连续），加载到寄存器时配合带转置的
+ ldmatrix.trans，硬件会自动在寄存器层面把 $V$ 转置成沿 $N$ 连续的格式，满足 TN
+ MMA 的要求。
+ */
 using SmemRowAtom = decltype(composition(
     Swizzle<3, 3, 3>{}, Layout<Shape<_8, HeadDim>, Stride<HeadDim, _1>>{}));
 using SmemColAtom = decltype(composition(
@@ -48,11 +68,19 @@ template <int kStages> struct SmemConfig {
 };
 
 // One transaction moves eight FP16 values (16 bytes).
+// copy tile 是 32×32, 64×64 tile在两个方向各重复两次
 using G2SAtom = Copy_Atom<SM80_CP_ASYNC_CACHEGLOBAL<uint128_t>, Element>;
+/**
+ * @brief 前面 SmemConfig::LayoutV 把 $V$ 暴露成了逻辑形状 (HeadDim,
+ * BlockN)，其中第 0 维 HeadDim 才是内存连续的维度（Stride 为 1）。128-bit
+ * 向量化拷贝（8 个 half_t）必须沿着内存连续的维度进行，所以 ValLayout 必须写成
+ * Shape<_8, _1>（沿第 0 维连续），ThreadLayout 也相应转置为 Shape<_4, _32>,
+ * Stride<_1, _4>。本质上：G2SCol 只是 G2SRow
+ * 的逻辑转置，它们在物理内存上的读写模式完全一样。
+ */
 using G2SRow = decltype(make_tiled_copy(
     G2SAtom{}, Layout<Shape<_32, _4>, Stride<_4, _1>>{},
-    Layout<Shape<_1, _8>>{})); // copy tile 是 32×32, 64×64 tile
-                               // 在两个方向各重复两次
+    Layout<Shape<_1, _8>>{}));
 using G2SCol = decltype(make_tiled_copy(
     G2SAtom{}, Layout<Shape<_4, _32>, Stride<_1, _4>>{},
     Layout<Shape<_8, _1>>{}));
@@ -126,8 +154,8 @@ __global__ __launch_bounds__(kThreads, 2) void flash_attn_cutlass3_kernel(
 
   Tensor gQ =
       local_tile(mQ, make_tile(BlockM{}, HeadDim{}), make_coord(q_block, 0));
-  Tensor gK = local_tile(mK, make_tile(BlockN{}, HeadDim{}),
-                         make_coord(_, 0)); // gK shape ≈ (64,64,num_kv_tiles)
+  // gK shape ≈ (64,64,num_kv_tiles)
+  Tensor gK = local_tile(mK, make_tile(BlockN{}, HeadDim{}), make_coord(_, 0));
   Tensor gVt =
       local_tile(mVt, make_tile(HeadDim{}, BlockN{}), make_coord(0, _));
   Tensor gO =
